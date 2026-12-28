@@ -1,0 +1,183 @@
+name: APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Source
+        run: |
+          mkdir -p app/src/main/java/tj/klod app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'tj.klod'
+            compileSdk 34
+            defaultConfig { applicationId 'tj.klod'; minSdk 26; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          dependencies {
+            implementation 'net.java.dev.jna:jna:5.13.0@aar'
+            implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent></queries>
+            <application android:label="Клод">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Ear" android:foregroundServiceType="microphone"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/tj/klod/Main.java <<'EOF'
+          package tj.klod;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          public class Main extends Activity {
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              Button go = new Button(this);
+              go.setText("Старт");
+              setContentView(go);
+              requestPermissions(new String[]{"android.permission.RECORD_AUDIO",
+                "android.permission.POST_NOTIFICATIONS"}, 1);
+              go.setOnClickListener(v -> {
+                if (!Settings.canDrawOverlays(this))
+                  startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
+                else if (checkSelfPermission("android.permission.RECORD_AUDIO") == 0)
+                  startForegroundService(new Intent(this, Ear.class));
+              });
+            }
+          }
+          EOF
+          cat > app/src/main/java/tj/klod/Ear.java <<'EOF'
+          package tj.klod;
+          import android.app.*;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.IBinder;
+          import android.provider.AlarmClock;
+          import org.json.JSONObject;
+          import org.vosk.*;
+          import org.vosk.android.*;
+          public class Ear extends Service implements RecognitionListener {
+            SpeechService mic;
+            long armed;
+            boolean started;
+            public IBinder onBind(Intent i) { return null; }
+            Notification note(String s) {
+              return new Notification.Builder(this, "k").setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                .setContentTitle("Клод").setContentText(s).build();
+            }
+            void show(String s) { getSystemService(NotificationManager.class).notify(1, note(s)); }
+            public int onStartCommand(Intent i, int f, int id) {
+              if (started) return START_NOT_STICKY;
+              started = true;
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("k", "Клод", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, note("Загрузка..."));
+              StorageService.unpack(this, "model-ru", "model", model -> {
+                try {
+                  mic = new SpeechService(new Recognizer(model, 16000f), 16000f);
+                  mic.startListening(this);
+                  show("Слушаю");
+                } catch (Exception e) { show("Ошибка: " + e.getMessage()); }
+              }, e -> show("Ошибка: " + e.getMessage()));
+              return START_NOT_STICKY;
+            }
+            public void onResult(String json) {
+              try {
+                String t = new JSONObject(json).optString("text");
+                if (t.isEmpty()) return;
+                show("Услышал: " + t);
+                String[] w = t.split(" ");
+                for (int i = 0; i < w.length; i++)
+                  if (w[i].matches("клод|клот|клода|клауд")) {
+                    String rest = String.join(" ", java.util.Arrays.copyOfRange(w, i + 1, w.length));
+                    if (rest.isEmpty()) armed = System.currentTimeMillis() + 7000; else run(rest);
+                    return;
+                  }
+                if (System.currentTimeMillis() < armed) { armed = 0; run(t); }
+              } catch (Exception e) { show("Ошибка: " + e.getMessage()); }
+            }
+            void run(String t) {
+              String c = t.replace(" ", "");
+              if (c.contains("будильник")) alarm(t);
+              else if (c.contains("сообщени")) {
+                String body = t.replaceFirst(".*сообщени\\S*", "").trim();
+                go(new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")).putExtra("sms_body", body));
+              }
+              else if (c.contains("позвони") || c.contains("звонок")) go(new Intent(Intent.ACTION_DIAL));
+              else if (c.contains("найди")) {
+                String q = t.replaceAll("найди|на ютубе|на ютуб|в интернете", "").trim();
+                web((c.contains("ютуб") ? "https://www.youtube.com/results?search_query="
+                  : "https://www.google.com/search?q=") + Uri.encode(q));
+              }
+              else if (c.contains("ютуб")) app("com.google.android.youtube", "https://youtube.com");
+              else if (c.contains("телеграм")) app("org.telegram.messenger", "https://t.me");
+              else if (c.matches(".*(ватс|вотс|вацап|ватцап).*")) app("com.whatsapp", "https://wa.me");
+              else if (c.contains("хром")) app("com.android.chrome", "https://google.com");
+              else if (c.contains("сомон")) web("https://somon.tj");
+              else show("Не понял: " + t);
+            }
+            void alarm(String t) {
+              String[] n = ("один два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать "
+                + "тринадцать четырнадцать пятнадцать шестнадцать семнадцать восемнадцать девятнадцать двадцать").split(" ");
+              int hour = 0;
+              for (String word : t.split(" ")) {
+                if (word.equals("час")) hour += 1;
+                for (int i = 0; i < n.length; i++) if (word.equals(n[i])) hour += i + 1;
+              }
+              Intent a = new Intent(AlarmClock.ACTION_SET_ALARM);
+              if (hour > 0 && hour < 24) a.putExtra(AlarmClock.EXTRA_HOUR, hour).putExtra(AlarmClock.EXTRA_MINUTES, 0);
+              go(a);
+            }
+            void app(String pkg, String url) {
+              Intent i = getPackageManager().getLaunchIntentForPackage(pkg);
+              if (i != null) go(i); else web(url);
+            }
+            void web(String url) { go(new Intent(Intent.ACTION_VIEW, Uri.parse(url))); }
+            void go(Intent i) { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+            public void onPartialResult(String s) {}
+            public void onFinalResult(String s) {}
+            public void onError(Exception e) { show("Ошибка: " + e.getMessage()); }
+            public void onTimeout() {}
+            public void onDestroy() { if (mic != null) { mic.stop(); mic.shutdown(); } }
+          }
+          EOF
+      - name: Russian model
+        run: |
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip
+          unzip -q m.zip
+          mv vosk-model-small-ru-0.22 app/src/main/assets/model-ru
+          echo 1 > app/src/main/assets/model-ru/uuid
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: {name: klod-apk, path: app/build/outputs/apk/debug/app-debug.apk}
